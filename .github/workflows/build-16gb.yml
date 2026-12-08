@@ -50,6 +50,8 @@ jobs:
           db.write_text("\n".join(lines) + "\n")
 
           # 2. Strip UniXNUPkg & DarwinBootPkg references, and fix Binaries/sheng refs when SHENG_VENDOR_HW=0
+          USB_KEEP = ("UsbPwrCtrlDxe", "XhciPciEmulationDxe", "XhciDxe",
+                      "UsbBusDxe", "UsbKbDxe", "UsbMassStorageDxe")
           for rel in ["sheng.dsc", "sheng.fdf", "Include/DXE.inc", "Include/APRIORI.inc", "Include/RAW.inc"]:
               p = pkg / rel
               if p.is_file():
@@ -60,6 +62,10 @@ jobs:
                       l = l.replace("Binaries/sheng/MdeModulePkg/", "MdeModulePkg/")
                       if rel in ("Include/APRIORI.inc", "Include/RAW.inc") and "Binaries/sheng/" in l:
                           continue
+                      # keep only the USB host drivers we actually staged into Binaries/sheng
+                      if "Binaries/sheng/" in l and not any(k in l for k in USB_KEEP):
+                          if not l.replace("Binaries/sheng/", "").startswith("MdeModulePkg/"):
+                              continue
                       out.append(l)
                   p.write_text("\n".join(out) + "\n")
 
@@ -67,6 +73,40 @@ jobs:
           shutil.copy2("winuefi/Include/BootResetCore.h", pkg / "Include/BootResetCore.h")
           shutil.copytree("winuefi/Drivers/ShengUfsHcDxe", pkg / "Drivers/ShengUfsHcDxe", dirs_exist_ok=True)
           shutil.copytree("winuefi/Drivers/ShengPcie0Dxe", pkg / "Drivers/ShengPcie0Dxe", dirs_exist_ok=True)
+
+          # 3a. USB HOST STACK — the vendor Binaries submodule ships NO sheng device, so upstream
+          # Include/DXE.inc references (XhciPciEmulationDxe / XhciDxe / UsbPwrCtrlDxe) either vanish
+          # or their Binaries/sheng/... path does not exist, leaving the FV with UsbBus/UsbKb/
+          # UsbMassStorage but NO XHCI controller driver at all: USB ports power up but never
+          # enumerate, so the SharKy menu can't see a keyboard and Windows usbxhci.sys inherits a
+          # dead controller. Stage the SM8550 qrd8550 reference ARM64 binaries into
+          # Binaries/sheng/QcomPkg/Drivers/ and re-point DXE.inc at them.
+          usb_bin_dst = Path("uefi-src/Binaries/sheng/QcomPkg/Drivers")
+          usb_bin_dst.mkdir(parents=True, exist_ok=True)
+          USB_DRIVERS = ["XhciPciEmulationDxe", "XhciDxe", "UsbPwrCtrlDxe",
+                         "UsbBusDxe", "UsbKbDxe", "UsbMassStorageDxe"]
+          for drv in USB_DRIVERS:
+              shutil.copytree(f"winuefi/Drivers/{drv}", usb_bin_dst / drv, dirs_exist_ok=True)
+          dxe_inc = pkg / "Include/DXE.inc"
+          dinc = dxe_inc.read_text() if dxe_inc.is_file() else ""
+          usb_block = (
+              "  INF Binaries/sheng/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf\n"
+              "  INF Binaries/sheng/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.inf\n"
+              "  INF Binaries/sheng/QcomPkg/Drivers/XhciDxe/XhciDxe.inf\n"
+              "  INF Binaries/sheng/QcomPkg/Drivers/UsbBusDxe/UsbBusDxe.inf\n"
+              "  INF Binaries/sheng/QcomPkg/Drivers/UsbKbDxe/UsbKbDxe.inf\n"
+              "  INF Binaries/sheng/QcomPkg/Drivers/UsbMassStorageDxe/UsbMassStorageDxe.inf\n"
+          )
+          if "XhciPciEmulationDxe.inf" not in dinc:
+              # strip whatever stale USB lines survived, then insert the full block once
+              kept = [l for l in dinc.splitlines()
+                      if not any(k in l for k in ("UsbBusDxe", "UsbKbDxe", "UsbMassStorageDxe",
+                                                  "XhciDxe", "XhciPciEmulationDxe", "UsbPwrCtrlDxe",
+                                                  "UsbfnDwc3Dxe", "UsbMsdDxe", "UsbDeviceDxe",
+                                                  "UsbConfigDxe", "UsbInitDxe"))]
+              dinc = "\n".join(kept) + "\n" + usb_block
+              dxe_inc.write_text(dinc)
+
           fdf = pkg / "sheng.fdf"
           txt = fdf.read_text()
           if "7E374E25-8E01-4FEE-87F2-390C23C606CD" not in txt:
